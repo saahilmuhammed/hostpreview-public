@@ -1,163 +1,104 @@
-// frontend/nfpreview.js
+const $ = (id) => document.getElementById(id);
+const form = $('previewForm'), submitBtn = $('submitBtn'), screen = $('screen'),
+  screenLink = $('screenLink'), copyBtn = $('copyBtn'), openBtn = $('openBtn'), message = $('message');
 
-const form = document.getElementById('previewForm');
-const submitBtn = document.getElementById('submitBtn'); // may be null, harmless
-const messageDiv = document.getElementById('message');
-const previewContainer = document.getElementById('previewContainer');
-const statusIndicator = document.getElementById('statusIndicator');
-const statusText = document.getElementById('statusText');
+const IP = /^(?:(?:25[0-5]|2[0-4]\d|[01]?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d?\d)$/;
+const DOMAIN = /^([a-z0-9]+(-[a-z0-9]+)*\.)+[a-z]{2,}$/i;
+let url = '';
 
-// NEW: replace old previewUrlDiv
-const previewToolbar = document.getElementById('previewToolbar');   // wrapper with buttons
-const previewUrlText = document.getElementById('previewUrlText');   // shows full URL
-
-let currentPreviewId = null;
-
-function setStatus(status, text) {
-  if (!statusIndicator || !statusText) return;
-  statusIndicator.className = `status-indicator ${status}`;
-  statusText.textContent = text;
+function say(text, error) {
+  message.textContent = text; // textContent: server error text is never parsed as HTML
+  message.className = error ? 'error' : '';
 }
 
-function showMessage(text, type) {
-  if (!messageDiv) return;
-  messageDiv.innerHTML = `<div class="${type}-message">${text}</div>`;
-  setTimeout(() => {
-    messageDiv.innerHTML = '';
-  }, 5000);
+function setUrl(next) {
+  url = next;
+  copyBtn.disabled = openBtn.disabled = screenLink.hidden = !next;
+  if (next) screenLink.href = next;
 }
 
-function showPreview(previewUrl) {
-  const fullUrl = window.location.origin + previewUrl;
-
-  previewContainer.innerHTML =
-    `<iframe class="preview-frame" src="${previewUrl}" ` +
-    `sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-modals" ` +
-    `style="width: 100%; height: 400px; border: none; border-radius: 6px; box-shadow: 0 4px 20px rgba(0,0,0,0.5);"></iframe>`;
-
-  // UPDATED: use toolbar instead of previewUrlDiv
-  if (previewUrlText) {
-    previewUrlText.textContent = fullUrl;
+// Scales the 1600x1000 scene to cover the window and keeps the card aligned with it.
+// The iframe renders at 1280px wide inside the TV screen.
+const stage = $('stage'), card = $('card'), view = $('view');
+const narrow = matchMedia('(max-width:900px),(max-aspect-ratio:23/20)');
+function fit() {
+  const w = document.documentElement.clientWidth, h = innerHeight;
+  if (narrow.matches) {
+    const s = Math.min(w, 520) / 480; // crop to the TV: x 860-1340, y 150-660
+    view.style.height = `${510 * s}px`;
+    stage.style.transform = `translate(${w / 2 - 1100 * s}px,${-150 * s}px) scale(${s})`;
+    card.style.transform = '';
+    return;
   }
-  if (previewToolbar) {
-    previewToolbar.style.display = 'flex';
-  }
+  const s = Math.min(Math.max(w / 1600, h / 1000), h / 750);
+  const x = (w - 1600 * s) / 2, y = Math.max(h - 1000 * s, Math.min(0, h / 2 - 505 * s));
+  view.style.height = '';
+  stage.style.transform = `translate(${x}px,${y}px) scale(${s})`;
+  card.style.transform = `translate(${x + 280 * s}px,${y + 140 * s}px) scale(${s})`;
 }
+addEventListener('resize', fit);
+fit();
 
-function copyPreviewLink(url) {
-  navigator.clipboard.writeText(url).then(() => {
-    showMessage('Preview link copied to clipboard!', 'success');
-  }).catch(() => {
-    const textarea = document.createElement('textarea');
-    textarea.value = url;
-    document.body.appendChild(textarea);
-    textarea.select();
-    document.execCommand('copy');
-    document.body.removeChild(textarea);
-    showMessage('Preview link copied to clipboard!', 'success');
-  });
-}
-
-function showPlaceholder(text) {
-  previewContainer.innerHTML =
-    `<div class="preview-placeholder" style="color: #aaa; font-size: 1rem;">${text}</div>`;
-
-  // UPDATED: clear/hide toolbar instead of touching previewUrlDiv
-  if (previewUrlText) {
-    previewUrlText.textContent = '';
-  }
-  if (previewToolbar) {
-    previewToolbar.style.display = 'none';
-  }
-}
-
-function validateIP(ip) {
-  const ipRegex = /^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$/;
-  return ipRegex.test(ip);
-}
-
-function validateDomain(domain) {
-  const domainRegex = /^([a-z0-9]+(-[a-z0-9]+)*\.)+[a-z]{2,}$/i;
-  return domainRegex.test(domain);
-}
-
-async function fetchPreviewLink(domain, ip, protocol, path) {
-  try {
-    const response = await fetch('/api/preview-link', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        domain,
-        ip,
-        protocol: protocol || null,
-        path: path || null,
-      }),
-    });
-
-    if (!response.ok) {
-      const errorData = await response.json();
-      throw new Error(errorData.detail || 'Failed to generate preview link');
+function showPreview(path) {
+  screen.querySelector('iframe')?.remove();
+  const frame = document.createElement('iframe');
+  frame.title = 'Preview of the site';
+  frame.tabIndex = -1;
+  frame.setAttribute('sandbox', 'allow-same-origin allow-scripts allow-forms');
+  // Don't hide a half-loaded page behind static while slow assets finish.
+  const reveal = setTimeout(() => screen.classList.remove('loading'), 4000);
+  frame.onload = () => {
+    if (!frame.isConnected) return;
+    clearTimeout(reveal);
+    screen.classList.remove('loading');
+    const doc = frame.contentDocument;
+    // Proxy failures come back as JSON: {"detail": "..."}
+    if (doc?.contentType === 'application/json') {
+      let detail;
+      try { detail = JSON.parse(doc.body.textContent).detail; } catch {}
+      if (detail) { frame.remove(); setUrl(''); say(detail, true); return; }
     }
-
-    const data = await response.json();
-    return data.previewUrl;
-  } catch (error) {
-    showMessage(`Error: ${error.message}`, 'error');
-    throw error;
-  }
+    say('Loaded. Click the screen to open it full size.');
+  };
+  frame.src = path;
+  screen.querySelector('.noise').before(frame);
 }
 
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
+  const { domain, ip, protocol, path } = Object.fromEntries(
+    [...new FormData(form)].map(([k, v]) => [k, v.trim()]));
+  if (!DOMAIN.test(domain)) return say('Enter a domain like example.com, without https://', true);
+  if (!IP.test(ip)) return say('Enter an IPv4 address like 203.0.113.10', true);
 
-  const domain = form.domain.value.trim();
-  const ip = form.ip.value.trim();
-  const protocol = form.protocol ? form.protocol.value.trim() : '';
-  const path = form.path ? form.path.value.trim() : '';
-
-  if (!validateDomain(domain)) {
-    showMessage('Invalid domain format', 'error');
-    return;
-  }
-
-  if (!validateIP(ip)) {
-    showMessage('Invalid IP address format', 'error');
-    return;
-  }
-
-  if (submitBtn) submitBtn.disabled = true;
-  setStatus('loading', 'Connecting...');
-  previewContainer.innerHTML =
-    '<div style="color: #aaa; font-size: 1rem;">Loading...</div>';
-
-  if (previewToolbar) {
-    previewToolbar.style.display = 'none';
-  }
-
+  submitBtn.disabled = true;
+  setUrl('');
+  screen.querySelector('iframe')?.remove();
+  screen.classList.add('loading');
+  say('Connecting to the server…');
   try {
-    const previewUrl = await fetchPreviewLink(domain, ip, protocol, path);
-    if (!previewUrl) {
-      throw new Error('Preview URL not generated');
+    const res = await fetch('/api/preview-link', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domain, ip, protocol: protocol || null, path: path || null }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      const d = data.detail;
+      throw new Error(Array.isArray(d) ? d[0].msg : d || 'Could not create the preview link');
     }
-    currentPreviewId = previewUrl;
-    setStatus('loading', 'Loading website...');
-    showPreview(previewUrl);
-  } catch (error) {
-    previewContainer.innerHTML =
-      `<div style="color: #f00; font-size: 1rem;">Error: ${error.message}</div>`;
-    setStatus('error', 'Error');
-    if (previewToolbar) {
-      previewToolbar.style.display = 'none';
-    }
+    setUrl(location.origin + data.previewUrl);
+    showPreview(data.previewUrl);
+  } catch (err) {
+    screen.classList.remove('loading');
+    say(err.message, true);
   } finally {
-    if (submitBtn) submitBtn.disabled = false;
+    submitBtn.disabled = false;
   }
 });
 
-// Initialize
-setStatus('', 'Ready');
-showPlaceholder('Enter a domain, IP, protocol and path to preview the website');
-
-window.copyPreviewLink = copyPreviewLink;
+copyBtn.addEventListener('click', () =>
+  navigator.clipboard.writeText(url).then(
+    () => say('Preview URL copied.'),
+    () => say(url)));
+openBtn.addEventListener('click', () => window.open(url, '_blank', 'noopener'));

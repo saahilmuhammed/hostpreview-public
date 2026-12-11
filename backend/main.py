@@ -3,13 +3,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, validator
 import uuid
 import httpx
-import ssl
 import re
 import gzip
 import zlib
 from typing import Optional
 from bs4 import BeautifulSoup
 import logging
+import asyncio
+import ipaddress
 
 app = FastAPI()
 
@@ -43,6 +44,9 @@ class PreviewRequest(BaseModel):
         ip_pattern = r"^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$"
         if not re.match(ip_pattern, v):
             raise ValueError("Invalid IP address format")
+        # No private, loopback or cloud-metadata targets
+        if not ipaddress.ip_address(v).is_global:
+            raise ValueError("Only public IP addresses can be previewed")
         return v
 
     @validator("protocol")
@@ -69,6 +73,13 @@ class PreviewRequest(BaseModel):
 preview_links = {}
 
 
+async def block_internal(request):
+    # Runs on every hop, so a redirect cannot reach an internal address either
+    infos = await asyncio.get_running_loop().getaddrinfo(request.url.host, None)
+    if not all(ipaddress.ip_address(i[4][0]).is_global for i in infos):
+        raise HTTPException(status_code=403, detail="Target resolves to a non-public address")
+
+
 @app.post("/api/preview-link")
 async def generate_preview_link(req: PreviewRequest):
     if not req.domain or not req.ip:
@@ -79,6 +90,8 @@ async def generate_preview_link(req: PreviewRequest):
         "ip": req.ip,
         "protocol": req.protocol,
         "path": req.path,
+        # One connection pool per preview, so assets reuse the TLS connection
+        "transport": httpx.AsyncHTTPTransport(verify=False),
     }
     return {"previewUrl": f"/preview/{preview_id}/"}
 
@@ -135,9 +148,9 @@ async def preview_proxy(preview_id: str, full_path: str = "", request: Request =
         else:
             joined_path = f"{joined_path}?{query_string}"
 
-    protocol_order = (
-        [preferred_protocol] if preferred_protocol in ("http", "https") else ["https", "http"]
-    )
+    # Reuse whichever scheme worked first, so assets don't each retry a dead HTTPS
+    working = preferred_protocol or data.get("scheme")
+    protocol_order = [working] if working else ["https", "http"]
 
     for scheme in protocol_order:
         if scheme is None:
@@ -167,52 +180,49 @@ async def preview_proxy(preview_id: str, full_path: str = "", request: Request =
             if request.method in ("POST", "PUT", "PATCH"):
                 body = await request.body()
 
-            ssl_ctx = None
-            if scheme == "https":
-                ssl_ctx = ssl.create_default_context()
-                ssl_ctx.check_hostname = False
-                ssl_ctx.verify_mode = ssl.CERT_NONE
-
-            timeout = httpx.Timeout(15.0, connect=10.0)
-            async with httpx.AsyncClient(
-                verify=ssl_ctx,
-                timeout=timeout,
+            # Not closed on purpose: closing the client would close the shared pool.
+            # A new client per request keeps cookies from being stored here.
+            client = httpx.AsyncClient(
+                transport=data["transport"],
+                timeout=httpx.Timeout(15.0, connect=10.0),
                 follow_redirects=True,
-            ) as client:
-                resp = await client.request(
-                    request.method,
-                    target_url,
-                    headers=headers,
-                    content=body,
-                )
+                event_hooks={"request": [block_internal]},
+            )
+            resp = await client.request(
+                request.method,
+                target_url,
+                headers=headers,
+                content=body,
+            )
+            data["scheme"] = scheme
 
-                raw_content = await resp.aread()
-                content_encoding = resp.headers.get("content-encoding", "").lower().strip()
+            raw_content = await resp.aread()
+            content_encoding = resp.headers.get("content-encoding", "").lower().strip()
 
-                if content_encoding and content_encoding != "identity":
-                    try:
-                        if "gzip" in content_encoding or "x-gzip" in content_encoding:
-                            content = gzip.decompress(raw_content)
-                        elif "deflate" in content_encoding:
-                            try:
-                                content = zlib.decompress(raw_content)
-                            except zlib.error:
-                                content = zlib.decompress(raw_content, -zlib.MAX_WBITS)
-                        elif "br" in content_encoding:
-                            try:
-                                import brotli
-                                content = brotli.decompress(raw_content)
-                            except (ImportError, Exception):
-                                content = raw_content
-                        else:
+            if content_encoding and content_encoding != "identity":
+                try:
+                    if "gzip" in content_encoding or "x-gzip" in content_encoding:
+                        content = gzip.decompress(raw_content)
+                    elif "deflate" in content_encoding:
+                        try:
+                            content = zlib.decompress(raw_content)
+                        except zlib.error:
+                            content = zlib.decompress(raw_content, -zlib.MAX_WBITS)
+                    elif "br" in content_encoding:
+                        try:
+                            import brotli
+                            content = brotli.decompress(raw_content)
+                        except (ImportError, Exception):
                             content = raw_content
-                    except Exception:
+                    else:
                         content = raw_content
-                else:
+                except Exception:
                     content = raw_content
+            else:
+                content = raw_content
 
-                status_code = resp.status_code
-                response_headers_dict = dict(resp.headers)
+            status_code = resp.status_code
+            response_headers_dict = dict(resp.headers)
 
             excluded_headers = [
                 "connection",
@@ -311,6 +321,8 @@ async def preview_proxy(preview_id: str, full_path: str = "", request: Request =
                 media_type=content_type,
             )
 
+        except HTTPException:
+            raise
         except httpx.TimeoutException:
             logger.error(f"Timeout while connecting to {target_url}")
             if scheme == "https":
