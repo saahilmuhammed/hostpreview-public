@@ -58,15 +58,9 @@ button:disabled{opacity:.4;cursor:default}
 #screenLink{position:absolute;inset:0}
 #screenLink[hidden]{display:none}
 
-/* narrow or portrait: TV crop on top, card below */
-@media (max-width:900px),(max-aspect-ratio:23/20){
-  body{height:auto;min-height:100dvh;overflow:auto;background:var(--panel)}
-  .view{position:relative;overflow:hidden}
-  .glass{display:none}
-  .card{position:relative;width:100%;max-width:500px;height:auto;margin:0 auto;padding:28px 22px;border-radius:0}
-  h1{margin-top:32px}
-  #message{height:auto;min-height:44px}
-}
+body{background:linear-gradient(#5c292e,#3b1a0e) no-repeat #3b1a0e}
+main{position:fixed;inset:0;overflow:hidden}
+.fade{-webkit-mask-image:linear-gradient(transparent,#000 12%,#000 88%,transparent);mask-image:linear-gradient(transparent,#000 12%,#000 88%,transparent)}
 @media (prefers-reduced-motion:reduce){.loading .noise{animation:none}button{transition:none}}
 </style>
 </head>
@@ -113,6 +107,6 @@ button:disabled{opacity:.4;cursor:default}
     <p class="foot">More tools on <a href="https://xgrid.space">xgrid.space</a></p>
   </section>
 </main>
-<script src="nfpreview.js?v=2" defer></script>
+<script src="nfpreview.js?v=6" defer></script>
 </body>
 </html>
